@@ -47,6 +47,9 @@ defmodule RetrievalNode.Ingest.PathFilter do
         Enum.all?(patterns, &(is_binary(&1) and String.trim(&1) not in ["", "!"]))
 
   # A glob becomes `^<glob>(/.*)?$`: the path itself, or anything below it.
+  # sobelow: literals are escaped; only `.*`, `[^/]*` and `[^/]` are generated, from
+  # `exclude` patterns the operator wrote.
+  # sobelow_skip ["DOS.Regex"]
   defp to_regex(glob) do
     body =
       ~r/\*\*|\*|\?|[^*?]+/

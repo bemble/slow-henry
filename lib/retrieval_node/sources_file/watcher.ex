@@ -72,6 +72,8 @@ defmodule RetrievalNode.SourcesFile.Watcher do
     {:reply, Map.take(state, @status_keys), state}
   end
 
+  # sobelow: the operator's sources.toml path, never request input.
+  # sobelow_skip ["Traversal.FileModule"]
   defp check(state) do
     case File.read(state.path) do
       {:ok, body} ->

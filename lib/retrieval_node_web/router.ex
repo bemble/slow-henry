@@ -1,6 +1,10 @@
 defmodule RetrievalNodeWeb.Router do
   use RetrievalNodeWeb, :router
 
+  # sobelow: the CSP below is a fixed policy; sobelow 0.20 reports it as a
+  # low-confidence Config.CSP finding because the header value is built with
+  # `<>` (a "dynamic" setting to its analyzer), not because it is missing.
+  # sobelow_skip ["Config.CSP"]
   pipeline :browser do
     plug :accepts, ["html"]
     plug :fetch_session
@@ -37,6 +41,7 @@ defmodule RetrievalNodeWeb.Router do
     # Google's OAuth redirect (the registered loopback path) and the old URL.
     live "/google/callback", SettingsLive, :callback
     live "/google", SettingsLive, :index
+    live "/memories", MemoriesLive, :index
   end
 
   # Readiness probe — top-level (not under /api), no auth: a LAN-only slice

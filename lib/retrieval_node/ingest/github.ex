@@ -218,8 +218,7 @@ defmodule RetrievalNode.Ingest.GitHub do
 
   defp published?(node), do: node["isDraft"] != true and is_binary(node["publishedAt"])
 
-  @doc false
-  def to_release(node) do
+  defp to_release(node) do
     %{
       tag: node["tagName"],
       name: blank_to_nil(node["name"]),
@@ -299,8 +298,7 @@ defmodule RetrievalNode.Ingest.GitHub do
     }
   end
 
-  @doc false
-  def to_issue(repo, node) do
+  defp to_issue(repo, node) do
     %{
       number: node["number"],
       title: node["title"],

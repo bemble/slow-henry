@@ -18,8 +18,10 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
   the heuristic chunker until their native-AST path lands (fast-follow).
 
   Coverage invariant: every non-whitespace byte of a chunked file belongs to
-  exactly one chunk. Definition chunks (leaf-most boundary nodes) are emitted
-  as-is; the stretches between them — imports, constants, decorators, a class's
+  exactly one chunk. Definition chunks (leaf-most boundary nodes) start at their
+  leading attachments (`Attachments`: decorators, `export`, doc comments, Elixir
+  `@doc`/`@spec`); a container's own attachments fall into its first gap chunk.
+  The stretches between them — imports, constants, a class's
   header and fields, module-level statements, an Elixir module's `@moduledoc`/
   `use`/ExUnit `test` blocks — become `kind: "toplevel"` chunks. A container
   (a boundary node with nested boundaries) emits its nested chunks plus the
@@ -35,7 +37,7 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
 
   Elixir is the one language here whose grammar has no fixed boundary-kind
   set: `defmodule`/`def`/`defp`/... all parse as a bare `call` node (target:
-  identifier), so `chunk_boundary?/4` special-cases it with a predicate
+  identifier), so `chunk_boundary?/5` special-cases it with a predicate
   (target text in `@elixir_def_forms`) instead of a kind-set lookup. The form
   set and name canonicalisation (`defdelegate`, `Elixir.Foo` -> `Foo`) match
   `Graph.Extractor.TreeSitter`, so chunk breadcrumbs agree with entity names.
@@ -43,6 +45,8 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
 
   @behaviour RetrievalNode.Chunking
 
+  alias RetrievalNode.Chunking.Attachments
+  alias RetrievalNode.Chunking.BindingNames
   alias RetrievalNode.Chunking.HeuristicImpl
   alias RetrievalNode.Graph.Extractor
   alias TreeSitterLanguagePack, as: TS
@@ -67,11 +71,14 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
 
   @toplevel_kind "toplevel"
 
+  # Cap on `names` per gap chunk.
+  @max_names 20
+
   # Node kinds that mark a chunk boundary, per language. A node is emitted as a
   # chunk only if it has no chunkable descendants (leaf-most def); a container
   # (e.g. a class) yields its members instead, with the container name in the
   # breadcrumb — so methods are chunks scoped as "Class > method". Elixir has
-  # no entry here — see `chunk_boundary?/4`.
+  # no entry here — see `chunk_boundary?/5`.
   @chunk_kinds %{
     "python" => ~w(function_definition class_definition),
     "javascript" =>
@@ -188,7 +195,7 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
   defp document_chunks(root, source, language) do
     root
     |> extract(source, language, [])
-    |> add_gaps(source, 0, byte_size(source), "")
+    |> add_gaps(source, 0, byte_size(source), "", {root, language})
     |> fill_gap_lines(source)
   end
 
@@ -209,30 +216,83 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
     end
   end
 
-  defp extract(node, source, language, scope) do
+  # `inherited` is the lead of an enclosing wrapper (`export`, decorators): a
+  # definition that is its direct child starts there. Siblings absorbed into a
+  # definition's chunk (from its lead onward) are owned by its chunk and never searched for
+  # boundaries of their own. See `Attachments`.
+  defp extract(node, source, language, scope, inherited \\ nil) do
     kinds = Map.get(@chunk_kinds, language, [])
 
     node
     |> named_children()
-    |> Enum.flat_map(&extract_child(&1, source, language, scope, kinds))
+    |> plan_children(source, language, kinds, inherited)
+    |> Enum.flat_map(fn
+      {_child, :absorbed, _lead} -> []
+      {child, kind, lead} -> extract_child(child, kind, lead, source, language, scope)
+    end)
   end
 
-  defp extract_child(child, source, language, scope, kinds) do
-    if chunk_boundary?(child, source, language, kinds) do
-      emit_or_recurse(child, source, language, scope, TS.node_kind(child))
-    else
-      # Non-chunkable wrapper (block/body/decorator): descend, keep scope.
-      extract(child, source, language, scope)
-    end
+  # `{child, role, lead}` per child in document order, where role is the node
+  # kind for a boundary or wrapper, `:other` for anything descended generically,
+  # and `:absorbed` for attachments of a later definition.
+  defp plan_children(children, source, language, kinds, inherited) do
+    {entries, _nodes} =
+      Enum.reduce(children, {[], []}, fn child, {entries, nodes} ->
+        kind = TS.node_kind(child)
+
+        role =
+          cond do
+            chunk_boundary?(child, kind, source, language, kinds) -> {:boundary, kind}
+            Attachments.wrapper?(kind, language) -> {:wrapper, kind}
+            true -> :other
+          end
+
+        {entries, lead} =
+          case role do
+            :other ->
+              {entries, nil}
+
+            _ ->
+              {lead_byte, _row} =
+                lead = Attachments.lead(child, nodes, inherited, source, language)
+
+              {absorb_from(entries, lead_byte), lead}
+          end
+
+        {[{child, role, lead} | entries], [child | nodes]}
+      end)
+
+    Enum.reverse(entries)
   end
+
+  # Whatever the chunk now covers is owned by it, however the lead was chosen:
+  # every earlier sibling starting at or after `lead_byte` is absorbed.
+  defp absorb_from(entries, lead_byte) do
+    {covered, rest} =
+      Enum.split_while(entries, fn {child, _role, _lead} ->
+        TS.node_start_byte(child) >= lead_byte
+      end)
+
+    Enum.map(covered, fn {child, _role, _lead} -> {child, :absorbed, nil} end) ++ rest
+  end
+
+  defp extract_child(child, {:boundary, kind}, lead, source, language, scope),
+    do: emit_or_recurse(child, lead, source, language, scope, kind)
+
+  defp extract_child(child, {:wrapper, _kind}, lead, source, language, scope),
+    do: extract(child, source, language, scope, lead)
+
+  # Non-chunkable wrapper (block/body): descend, keep scope.
+  defp extract_child(child, :other, _lead, source, language, scope),
+    do: extract(child, source, language, scope)
 
   # Elixir has no fixed boundary-kind set (see moduledoc): every construct is
   # a `call` node discriminated by its target identifier's text.
-  defp chunk_boundary?(child, source, "elixir", _kinds) do
-    TS.node_kind(child) == "call" and elixir_def_form?(child, source)
+  defp chunk_boundary?(child, kind, source, "elixir", _kinds) do
+    kind == "call" and elixir_def_form?(child, source)
   end
 
-  defp chunk_boundary?(child, _source, _language, kinds), do: TS.node_kind(child) in kinds
+  defp chunk_boundary?(_child, kind, _source, _language, kinds), do: kind in kinds
 
   defp elixir_def_form?(call_node, source) do
     case TS.node_child_by_field_name(call_node, "target") do
@@ -250,29 +310,32 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
   # docstring, fields), scoped to the container; a leaf-most one is emitted as a
   # chunk itself. An Elixir module form is a container even with no nested
   # boundaries, so its macro-DSL body is gap-split under the size limits.
-  defp emit_or_recurse(child, source, language, scope, kind) do
+  defp emit_or_recurse(child, lead, source, language, scope, kind) do
     child_scope = enclosing_scope(child, source, language, scope) ++ [node_name(child, source)]
 
     case extract(child, source, language, child_scope) do
       [] ->
         if container_form?(child, source, language) do
-          emit_container(child, source, [], child_scope)
+          emit_container(child, lead, source, [], child_scope, language)
         else
-          [to_chunk(child, source, kind, child_scope)]
+          [to_chunk(child, lead, source, kind, child_scope)]
         end
 
       nested ->
-        emit_container(child, source, nested, child_scope)
+        emit_container(child, lead, source, nested, child_scope, language)
     end
   end
 
-  defp emit_container(node, source, nested, child_scope) do
+  # The container's own attachments land in its first gap chunk (the container
+  # is not one chunk), under the container breadcrumb.
+  defp emit_container(node, {lead_byte, _row}, source, nested, child_scope, language) do
     add_gaps(
       nested,
       source,
-      TS.node_start_byte(node),
+      lead_byte,
       TS.node_end_byte(node),
-      Enum.join(child_scope, " > ")
+      Enum.join(child_scope, " > "),
+      {node, language}
     )
   end
 
@@ -296,29 +359,7 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
 
   defp enclosing_scope(_node, _source, _language, scope), do: scope
 
-  # Collect direct named children in one O(n) cursor pass. The indexed
-  # `node_named_child/2` accessor rescans from the first child each call (O(n²)
-  # over siblings); the TreeCursor walks siblings in O(1) amortized.
-  defp named_children(node) do
-    cursor = TS.node_walk(node)
-
-    if TS.treecursor_goto_first_child(cursor) do
-      collect_siblings(cursor, [])
-    else
-      []
-    end
-  end
-
-  defp collect_siblings(cursor, acc) do
-    node = TS.treecursor_node(cursor)
-    acc = if TS.node_is_named(node), do: [node | acc], else: acc
-
-    if TS.treecursor_goto_next_sibling(cursor) do
-      collect_siblings(cursor, acc)
-    else
-      Enum.reverse(acc)
-    end
-  end
+  defp named_children(node), do: BindingNames.named_children(node)
 
   # Elixir boundary nodes are always kind "call"; every other language's
   # boundary kinds carry a "name" field directly.
@@ -417,19 +458,19 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
     end
   end
 
-  defp to_chunk(node, source, kind, scope) do
-    start_pos = TS.node_start_position(node)
+  defp to_chunk(node, {lead_byte, lead_row}, source, kind, scope) do
     end_pos = TS.node_end_position(node)
+    end_byte = TS.node_end_byte(node)
 
     %{
-      text: slice(source, node),
+      text: binary_part(source, lead_byte, end_byte - lead_byte),
       breadcrumb: Enum.join(scope, " > "),
-      start_line: start_pos.row + 1,
+      start_line: lead_row + 1,
       end_line: end_pos.row + 1,
       kind: kind,
       parse_status: :ok,
-      start_byte: TS.node_start_byte(node),
-      end_byte: TS.node_end_byte(node)
+      start_byte: lead_byte,
+      end_byte: end_byte
     }
   end
 
@@ -437,19 +478,24 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
 
   # Merge `chunks` (sorted, non-overlapping, all within [from, to)) with the
   # gaps of [from, to) they leave uncovered, returned in document order.
-  defp add_gaps(chunks, source, from, to, breadcrumb) do
+  # `scope` is the `{node, language}` being gapped: the names bound by its
+  # top-level statements are collected once and handed to the piece they fall in.
+  defp add_gaps(chunks, source, from, to, breadcrumb, {scope_node, language}) do
+    scope_index = BindingNames.collect(scope_node, source, language)
+
     {gaps, cursor} =
       Enum.reduce(chunks, {[], from}, fn chunk, {acc, cursor} ->
-        {gap_chunks(source, cursor, chunk.start_byte, breadcrumb) ++ acc, chunk.end_byte}
+        {gap_chunks(source, cursor, chunk.start_byte, breadcrumb, scope_index) ++ acc,
+         chunk.end_byte}
       end)
 
-    tail = gap_chunks(source, cursor, to, breadcrumb)
+    tail = gap_chunks(source, cursor, to, breadcrumb, scope_index)
     Enum.sort_by(chunks ++ gaps ++ tail, & &1.start_byte)
   end
 
   # Gap chunks for one uncovered byte range: trimmed to its non-whitespace
   # extent, then split into size-bounded line-aligned pieces.
-  defp gap_chunks(source, from, to, breadcrumb) do
+  defp gap_chunks(source, from, to, breadcrumb, scope_index) do
     case trim_range(source, from, to) do
       nil ->
         []
@@ -457,14 +503,19 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
       {s, e} ->
         source
         |> split_range(s, e, s, [])
-        |> Enum.flat_map(fn {ps, pe} -> piece_chunk(source, ps, pe, breadcrumb) end)
+        |> Enum.flat_map(fn {ps, pe} -> piece_chunk(source, ps, pe, breadcrumb, scope_index) end)
     end
   end
 
-  defp piece_chunk(source, from, to, breadcrumb) do
+  defp piece_chunk(source, from, to, breadcrumb, scope_index) do
     case trim_range(source, from, to) do
-      nil -> []
-      {s, e} -> [gap_chunk(source, s, e, breadcrumb)]
+      nil ->
+        []
+
+      {s, e} ->
+        names = BindingNames.names_in(scope_index.names, s, e, @max_names)
+        imports = BindingNames.imports_in(scope_index.imports, s, e)
+        [gap_chunk(source, s, e, breadcrumb, names, imports)]
     end
   end
 
@@ -518,11 +569,13 @@ defmodule RetrievalNode.Chunking.TreeSitterImpl do
     end
   end
 
-  defp gap_chunk(source, start_byte, end_byte, breadcrumb) do
+  defp gap_chunk(source, start_byte, end_byte, breadcrumb, names, imports) do
     %{
       text: binary_part(source, start_byte, end_byte - start_byte),
       breadcrumb: breadcrumb,
       kind: @toplevel_kind,
+      names: names,
+      import_ranges: imports,
       parse_status: :ok,
       start_byte: start_byte,
       end_byte: end_byte

@@ -20,10 +20,14 @@ defmodule RetrievalNode.Embedding.OllamaImplTest do
     )
 
     on_exit(fn ->
-      Application.put_env(:retrieval_node, OllamaImpl, prev.impl)
-      Application.put_env(:retrieval_node, :embedding_req_options, prev.req)
+      restore(OllamaImpl, prev.impl)
+      restore(:embedding_req_options, prev.req)
     end)
   end
+
+  # Putting nil back would leave the key set, and break later tests that read it.
+  defp restore(key, nil), do: Application.delete_env(:retrieval_node, key)
+  defp restore(key, value), do: Application.put_env(:retrieval_node, key, value)
 
   # Echo server: each input's vector encodes its position, so order is checkable.
   defp echo do

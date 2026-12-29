@@ -179,6 +179,8 @@ defmodule RetrievalNode.SourcesFile do
 
   # A read-only mount, or a single-file bind mount (which can't be renamed
   # over), fails here.
+  # sobelow: the operator's sources.toml path, as for read/1.
+  # sobelow_skip ["Traversal.FileModule"]
   defp write_file(path, body) do
     tmp = path <> ".tmp-#{System.unique_integer([:positive])}"
 
@@ -193,6 +195,8 @@ defmodule RetrievalNode.SourcesFile do
     end
   end
 
+  # sobelow: the operator's sources.toml path, as for read/1.
+  # sobelow_skip ["Traversal.FileModule"]
   defp unchanged(path, expected_hash) do
     current =
       case File.read(path) do
@@ -513,6 +517,9 @@ defmodule RetrievalNode.SourcesFile do
 
   # --- reading / validation ---
 
+  # sobelow: `path` is the operator's SOURCES_FILE / sources.toml (or the
+  # `mix rn.sources --file` argument), never request input.
+  # sobelow_skip ["Traversal.FileModule"]
   defp read(path) do
     case File.read(path) do
       {:ok, body} ->

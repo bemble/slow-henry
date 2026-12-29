@@ -203,18 +203,16 @@ defmodule RetrievalNode.Ingest.GitHubDocs do
     {:ok, _ids} = PendingChunks.insert_raw_all(Enum.map(paths, &deletion_row(source, &1)))
   end
 
-  @doc """
-  The paths of the source's `kind` documents that are indexed or staged —
-  only those in `state:` when given (merged PRs indexed before states
-  existed have none), marked `bot` with `bot: true`, and out of the
-  `max_age` window with `older_than: {cutoff, done_field}`: open and not
-  updated since the cutoff, or else done (`done_field`: "merged_at",
-  "closed_at") before it. An open one indexed before it carried
-  `updated_at` counts as out: setting `max_age` re-reads the history, so
-  one still active is staged again, with its date, after this deletion
-  (rows apply in arrival order).
-  """
-  def paths(source, kind, filters) do
+  # The paths of the source's `kind` documents that are indexed or staged —
+  # only those in `state:` when given (merged PRs indexed before states
+  # existed have none), marked `bot` with `bot: true`, and out of the
+  # `max_age` window with `older_than: {cutoff, done_field}`: open and not
+  # updated since the cutoff, or else done (`done_field`: "merged_at",
+  # "closed_at") before it. An open one indexed before it carried
+  # `updated_at` counts as out: setting `max_age` re-reads the history, so
+  # one still active is staged again, with its date, after this deletion
+  # (rows apply in arrival order).
+  defp paths(source, kind, filters) do
     paths_query(Chunk, source, kind, filters)
     |> union(^paths_query(PendingChunk, source, kind, [{:raw, true} | filters]))
     |> Repo.all()

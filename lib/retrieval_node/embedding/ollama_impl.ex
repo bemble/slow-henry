@@ -159,13 +159,13 @@ defmodule RetrievalNode.Embedding.OllamaImpl do
         data |> Enum.sort_by(& &1["index"]) |> Enum.map(&matryoshka(&1["embedding"]))
 
       {:ok, %{status: status}} when status in [502, 503, 504] ->
-        raise Unavailable, "Ollama at #{config(:endpoint)} returned #{status}"
+        raise Unavailable, reason: "HTTP #{status}", message: "Ollama at #{config(:endpoint)}"
 
       {:ok, %{status: status, body: body}} ->
         raise "Ollama returned #{status}: #{inspect(body, limit: 5, printable_limit: 200)}"
 
       {:error, reason} ->
-        raise Unavailable, "Ollama unreachable at #{config(:endpoint)}: #{inspect(reason)}"
+        raise Unavailable, reason: reason, message: "Ollama unreachable at #{config(:endpoint)}"
     end
   end
 

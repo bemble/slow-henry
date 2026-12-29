@@ -79,6 +79,20 @@ defmodule RetrievalNode.Embedding.ReembedTest do
     assert {:ok, 2} = Reembed.run(all: true)
   end
 
+  test "embed_hash follows the text actually embedded; other metadata is kept" do
+    c = chunk!(source!("a"), "lib/x.py", "LIMIT = 3")
+
+    Repo.update_all(from(x in Chunk, where: x.id == ^c.id),
+      set: [metadata: %{"path" => "lib/x.py", "embed_hash" => "hash of a text with a header"}]
+    )
+
+    assert {:ok, 1} = Reembed.run()
+
+    hash = :crypto.hash(:sha256, "lib/x.py\n\nLIMIT = 3") |> Base.encode16(case: :lower)
+
+    assert Repo.get!(Chunk, c.id).metadata == %{"path" => "lib/x.py", "embed_hash" => hash}
+  end
+
   test "a chunk the server re-embeds during the run is not redone" do
     a = source!("a")
     c = chunk!(a, "", "old text")

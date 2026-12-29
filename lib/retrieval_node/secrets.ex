@@ -55,6 +55,8 @@ defmodule RetrievalNode.Secrets do
     end
   end
 
+  # sobelow: a fixed file name in the operator's DATA_DIR, never request input.
+  # sobelow_skip ["Traversal.FileModule"]
   defp read do
     with {:ok, body} <- File.read(path()),
          {:ok, doc} <- Toml.decode(body) do
@@ -62,6 +64,8 @@ defmodule RetrievalNode.Secrets do
     end
   end
 
+  # sobelow: same path as read/0.
+  # sobelow_skip ["Traversal.FileModule"]
   defp write!(secrets) do
     File.mkdir_p!(data_dir())
     tmp = path() <> ".tmp-#{System.unique_integer([:positive])}"
