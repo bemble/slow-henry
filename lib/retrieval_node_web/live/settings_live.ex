@@ -35,7 +35,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
   use RetrievalNodeWeb, :live_view
 
   alias RetrievalNode.Embedding
-  alias RetrievalNode.Embedding.OllamaImpl
+  alias RetrievalNode.Embedding.{OllamaImpl, VoyageImpl}
   alias RetrievalNode.GitHub.OAuth, as: GitHubOAuth
   alias RetrievalNode.Google.OAuth
   alias RetrievalNode.Ingest.{Drive, Jira}
@@ -59,6 +59,7 @@ defmodule RetrievalNodeWeb.SettingsLive do
         result: nil,
         paste_form: to_form(%{"url" => ""}),
         ollama?: ollama?,
+        voyage?: Embedding.impl() == VoyageImpl,
         ollama: nil,
         profile: Embedding.profile(),
         profiles: RetrievalNode.Inventory.embedding_profiles(),
@@ -495,7 +496,10 @@ defmodule RetrievalNodeWeb.SettingsLive do
 
         <section id="ollama" class="space-y-2">
           <h2 class="text-lg font-semibold">Embeddings</h2>
-          <p :if={!@ollama?} class="text-sm opacity-70">
+          <p :if={@voyage?} id="voyage" class="text-sm opacity-70">
+            Computed by the Voyage AI API. Unset <code>VOYAGE_API_KEY</code> to stop using it.
+          </p>
+          <p :if={!@ollama? and !@voyage?} class="text-sm opacity-70">
             Computed in-process on the CPU. Set <code>OLLAMA_ENDPOINT</code>
             to use an Ollama server instead (see the README).
           </p>

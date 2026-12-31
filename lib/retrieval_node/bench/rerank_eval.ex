@@ -1,8 +1,8 @@
 defmodule RetrievalNode.Bench.RerankEval do
   @moduledoc """
   Plan 1.4 reranker eval: compares `Search.hybrid_search/2` with `rerank:
-  false` (plain RRF fusion) against `rerank: true` (cross-encoder rerank of
-  the top-50 RRF candidates) over the shared labeled query set, reporting
+  false` (plain RRF fusion) against `rerank: true` (the configured reranker
+  over the top-50 RRF candidates) over the shared labeled query set, reporting
   MRR, Hit@1, Hit@5, and latency p50/p95 per mode.
 
   Reuses `RetrievalNode.Bench.Runner`'s query loading/matcher-resolution/
@@ -98,6 +98,9 @@ defmodule RetrievalNode.Bench.RerankEval do
       queries_resolved: length(resolved),
       queries_unresolved: length(per_query) - length(resolved),
       top_k: top_k,
+      # Searches the reranker failed on: they kept the RRF ranking, so they
+      # drag the reranked aggregate towards the baseline.
+      rerank_failures: Enum.count(resolved, &(not &1.modes[true].reranked)),
       modes: Map.new(@modes, &{&1, aggregate_mode(resolved, &1)}),
       per_query: per_query
     }
@@ -126,7 +129,8 @@ defmodule RetrievalNode.Bench.RerankEval do
       hit_at_1: Metrics.hit_at_k(ranked_ids, relevant_ids, 1),
       hit_at_5: Metrics.hit_at_k(ranked_ids, relevant_ids, 5),
       first_relevant_rank: first_relevant_rank(ranked_ids, relevant_ids),
-      latency_ms: elapsed_us / 1000
+      latency_ms: elapsed_us / 1000,
+      reranked: Enum.any?(hits, &Map.has_key?(&1, :fused_score))
     }
   end
 

@@ -43,6 +43,7 @@ end
 # Query-time reranking (the ~91 MB in-process cross-encoder, loaded and
 # JIT-compiled at boot) only with RERANKING=true: off by default to spare small
 # machines. Off, a `rerank: true` search keeps the RRF ranking.
+# (RERANKING=voyage: see Voyage AI below.)
 if config_env() != :test do
   config :retrieval_node, reranking_serving_start: System.get_env("RERANKING") in ~w(true 1)
 end
@@ -96,6 +97,36 @@ if config_env() != :test and embedding_endpoint not in [nil, ""] do
 
   config :retrieval_node, RetrievalNode.Embedding.LlamaCppSidecarImpl,
     endpoint: embedding_endpoint
+end
+
+# Voyage AI (RetrievalNode.Voyage), billed by the token. VOYAGE_API_KEY selects
+# it for embeddings, over the settings above; no model is loaded here.
+# RERANKING=voyage also uses it for reranking.
+if config_env() != :test do
+  voyage_key = System.get_env("VOYAGE_API_KEY", "")
+
+  if voyage_key != "" do
+    options =
+      for {key, var} <- [
+            endpoint: "VOYAGE_ENDPOINT",
+            embedding_model: "VOYAGE_EMBEDDING_MODEL",
+            rerank_model: "VOYAGE_RERANK_MODEL"
+          ],
+          value = System.get_env(var),
+          value not in [nil, ""],
+          do: {key, value}
+
+    config :retrieval_node, RetrievalNode.Voyage, [{:api_key, voyage_key} | options]
+
+    config :retrieval_node,
+      embedding_impl: RetrievalNode.Embedding.VoyageImpl,
+      embedding_serving_start: false
+  end
+
+  if System.get_env("RERANKING") == "voyage" do
+    if voyage_key == "", do: raise("RERANKING=voyage needs VOYAGE_API_KEY")
+    config :retrieval_node, reranking_impl: RetrievalNode.Reranking.VoyageImpl
+  end
 end
 
 if config_env() == :prod do

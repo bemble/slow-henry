@@ -129,7 +129,10 @@ credentials it obtains itself (OAuth tokens) go to `DATA_DIR/secrets.toml`.
 | `OLLAMA_ENDPOINT` | Ollama server for embeddings, e.g. `http://localhost:11434` (see [Embeddings](#embeddings)). Unset: in-process CPU model. |
 | `OLLAMA_EMBEDDING_MODEL` | Ollama embedding model (default `nomic-embed-text`). |
 | `EMBEDDING_ENDPOINT` | llama.cpp `llama-server` for embeddings, instead of Ollama (see [Embeddings](#embeddings)). |
-| `RERANKING` | `true` loads the in-process cross-encoder (~91 MB, CPU) at boot for `semantic_search`'s `rerank: true`. Unset: not loaded, and `rerank: true` keeps the normal ranking. |
+| `VOYAGE_API_KEY` | Embeddings from the Voyage AI API (see [Voyage](#voyage)). Wins over `OLLAMA_ENDPOINT` and `EMBEDDING_ENDPOINT`. |
+| `VOYAGE_EMBEDDING_MODEL`, `VOYAGE_RERANK_MODEL` | Voyage models (default `voyage-code-4` and `rerank-3`). |
+| `VOYAGE_ENDPOINT` | Voyage API base URL (default `https://api.voyageai.com/v1`). For a key created in MongoDB Atlas: `https://ai.mongodb.com/v1`. |
+| `RERANKING` | What `semantic_search`'s `rerank: true` uses: `true` for the in-process cross-encoder (~91 MB, CPU, loaded at boot), `voyage` for Voyage. Unset: `rerank: true` keeps the normal ranking. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google Drive OAuth client (see below). |
 | `GOOGLE_REFRESH_TOKEN` | Optional: overrides the Google token stored by the `/settings` page. |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub App, for pull requests, issues and private clones (see below). |
@@ -235,6 +238,27 @@ the in-process ones (median cosine 0.99995 measured), so no re-embed is needed. 
 the server is down, the same applies as for Ollama below. The reranker stays in-process.
 `EMBEDDING_ENDPOINT` wins when `OLLAMA_ENDPOINT` is set too.
 
+### Voyage
+
+[Voyage AI](https://www.voyageai.com) is a paid API (MongoDB), with no model to run.
+Before setting `VOYAGE_API_KEY`:
+
+1. **Opt out of data use.** Everything indexed (code, pull requests, Jira issues,
+   Drive documents) and every search query is sent to Voyage, which can store it and
+   train on it unless an admin opts out in the dashboard's Terms of Service page.
+2. **Add a payment method.** Without one, the API is limited to 3 requests and 10,000
+   tokens per minute, too little to index anything.
+
+Then set the key, restart, and run `mix rn.reembed`: until it is done, searches compare
+Voyage vectors with the previous setup's, and vector results are unreliable.
+
+Vectors are requested with 512 dimensions and cut to the 384 of the database, so
+switching to and from Voyage needs no migration.
+
+`RERANKING=voyage` also has Voyage rerank searches made with `rerank: true`: one billed
+request each, with up to 8,000 bytes of each of the best 50 candidates. If it fails, the
+normal ranking is kept.
+
 ### Switching and outages
 
 **Switching setups.** Vectors from different backends, models or prefixes
@@ -253,7 +277,8 @@ the server is up (a chunk the server rewrites meanwhile keeps its new vector).
 Top-level code chunks get their "defines: …" header back only when their file is
 next ingested. Agent memories are not re-embedded.
 
-**When Ollama (or llama-server) is unreachable** (connection refused, timeout, 502/503/504),
+**When Ollama (or llama-server, or Voyage) is unreachable** (connection refused, timeout,
+502/503/504; for Voyage also a refused key or an exceeded rate limit),
 nothing is lost or given up: ingestion pauses the source and retries, from
 15 seconds up to every 5 minutes, without spending the files' attempts, and
 search falls back to full-text ranking — the search page shows a notice, and the

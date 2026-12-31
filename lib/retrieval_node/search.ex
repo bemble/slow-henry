@@ -10,6 +10,8 @@ defmodule RetrievalNode.Search do
 
   import Ecto.Query
 
+  require Logger
+
   alias RetrievalNode.Embedding
   alias RetrievalNode.Embedding.Unavailable
   alias RetrievalNode.Repo
@@ -48,11 +50,12 @@ defmodule RetrievalNode.Search do
       `false`). When true, runs the funnel: fetch a candidate pool of
       `max(rerank_candidates(), top_k)` (config `:rerank_candidates`, default
       50) via RRF — capped at `HybridQuery`'s 100-row maximum, which also
-      bounds the cross-encoder's per-query work — load their `content`, score each with
+      bounds the reranker's per-query work — load their `content`, score each with
       `Reranking.rerank_scores/2`, and return only the top `:top_k` by *rerank*
-      score. Rerank scores are raw cross-encoder logits, not RRF scores — a
+      score. Rerank scores are on the reranker's own scale, not RRF scores — a
       caller comparing scores across rerank on/off must use `:fused_score`
-      (present only in rerank hits), not `:score`.
+      (present only in rerank hits), not `:score`. If the reranker fails
+      (`Reranking.Failed`), the hits keep their RRF ranking and shape.
 
   Returns hits ordered by score descending (fused score normally; rerank score
   when `:rerank` is active). Each `:chunk` is a back-link projection (`id`,
@@ -126,7 +129,7 @@ defmodule RetrievalNode.Search do
   end
 
   @doc false
-  # The RRF pool fed to the cross-encoder: at least `top_k`, explicitly capped at
+  # The RRF pool fed to the reranker: at least `top_k`, explicitly capped at
   # HybridQuery's maximum (a larger `:rerank_candidates` is not silently passed
   # through only to be clamped inside the query). Public for SearchTest.
   @spec candidate_pool(pos_integer()) :: pos_integer()
@@ -175,6 +178,10 @@ defmodule RetrievalNode.Search do
     |> Enum.sort_by(fn {_row, score} -> score end, :desc)
     |> Enum.take(top_k)
     |> Enum.map(fn {row, score} -> to_hit(row, score) end)
+  rescue
+    e in Reranking.Failed ->
+      Logger.warning("#{Exception.message(e)}; keeping the RRF ranking")
+      rows |> Enum.take(top_k) |> Enum.map(&to_hit/1)
   end
 
   defp to_hit(row, rerank_score) do

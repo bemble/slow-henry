@@ -199,6 +199,16 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
     refute html =~ "connect-google"
   end
 
+  test "says when embeddings come from Voyage", %{conn: conn} do
+    prev = Application.fetch_env!(:retrieval_node, :embedding_impl)
+    Application.put_env(:retrieval_node, :embedding_impl, RetrievalNode.Embedding.VoyageImpl)
+    on_exit(fn -> Application.put_env(:retrieval_node, :embedding_impl, prev) end)
+
+    {:ok, view, _html} = live(conn, ~p"/settings?tab=ai")
+    assert has_element?(view, "#voyage")
+    assert has_element?(view, "#index-profiles", "voyage:voyage-code-4:384")
+  end
+
   describe "Ollama" do
     setup do
       prev = %{

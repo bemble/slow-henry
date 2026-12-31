@@ -21,6 +21,8 @@ defmodule Mix.Tasks.Rn.RerankEval do
   corpus, unwarmed embedding serving, or unwarmed reranking serving (only
   relevant when `NxServingImpl` is configured for either).
 
+  With `RERANKING=voyage`, every query is one billed rerank request.
+
   ## Options
 
     * `--queries PATH` — JSONL query file (default `priv/bench/queries.jsonl`)
@@ -118,6 +120,13 @@ defmodule Mix.Tasks.Rn.RerankEval do
       "\nReranker eval ran #{result.queries_resolved}/#{result.queries_total} queries " <>
         "(top_k=#{result.top_k}); #{result.queries_unresolved} unresolved (excluded from aggregates).\n"
     )
+
+    if result.rerank_failures > 0 do
+      Mix.shell().error(
+        "WARNING: reranking failed or returned nothing on #{result.rerank_failures} queries, " <>
+          "which count with their baseline ranking (see the log).\n"
+      )
+    end
 
     print_mode_table(result.modes)
     print_per_query_table(result.per_query)

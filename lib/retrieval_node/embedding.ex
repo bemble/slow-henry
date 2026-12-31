@@ -13,6 +13,8 @@ defmodule RetrievalNode.Embedding do
     * `RetrievalNode.Embedding.LlamaCppSidecarImpl` — HTTP to an external
       `llama-server --embedding` (e.g. on a GPU), selected by `EMBEDDING_ENDPOINT`
       (which wins over `OLLAMA_ENDPOINT`).
+    * `RetrievalNode.Embedding.VoyageImpl` — the Voyage AI API, selected by
+      `VOYAGE_API_KEY` (which wins over both endpoints).
 
   `embed/1` embeds a search query, `embed_batch/1` indexed texts (chunks, agent
   memories): impls that use task prefixes (search_query / search_document) rely
