@@ -5,9 +5,10 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
   score}` — **not** full content; expand a git hit with `get_file`, a Drive or
   Jira hit with `get_document` (`metadata.doc_id` / `metadata.issue_key`).
 
-  Optional `rerank: true` reranks the top RRF candidates with a cross-encoder
-  (experimental; adds latency and is off by default). It is ignored when the
-  server has no reranker loaded (`RERANKING` unset). When active, each result
+  Optional `rerank: true` reranks the top RRF candidates with the server's
+  reranker, a local cross-encoder or Voyage (experimental; adds latency and is
+  off by default). It is ignored when the server has no reranker (`RERANKING`
+  unset) or the reranker fails. When active, each result
   also carries `fused_score` — the original RRF score — alongside the rerank
   `score`, for comparing the two ranking modes.
 
@@ -62,7 +63,7 @@ defmodule RetrievalNode.MCP.Tools.SemanticSearch do
 
     field(:rerank, :boolean,
       description:
-        "Experimental: rerank top candidates with a cross-encoder (adds latency; default off)"
+        "Experimental: rerank top candidates with the server's reranker (adds latency; default off)"
     )
 
     field(:graph, :boolean,

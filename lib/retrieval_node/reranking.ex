@@ -1,6 +1,6 @@
 defmodule RetrievalNode.Reranking do
   @moduledoc """
-  Behaviour + dispatcher for the swappable cross-encoder reranking seam.
+  Behaviour + dispatcher for the swappable reranking seam.
 
   Resolves the configured implementation (`:reranking_impl`) at call time and
   delegates to it, so call sites (query-time top-K candidate reranking) never
@@ -8,16 +8,19 @@ defmodule RetrievalNode.Reranking do
 
     * `RetrievalNode.Reranking.NxServingImpl` — the v1 default: in-process
       Bumblebee/Nx.Serving cross-encoder over
-      cross-encoder/ms-marco-MiniLM-L-6-v2.
+      cross-encoder/ms-marco-MiniLM-L-6-v2. Scores are raw logits.
+    * `RetrievalNode.Reranking.VoyageImpl` — the Voyage AI API, selected by
+      `RERANKING=voyage`. Scores are its `relevance_score`.
 
-  Scores are raw, unnormalized cross-encoder logits — higher means more
-  relevant — one per passage, in input order. This module does not sort,
-  threshold, or normalize; callers do that with the scores as returned.
+  Higher means more relevant, one score per passage, in input order; the scale
+  depends on the implementation. This module does not sort, threshold, or
+  normalize; callers do that with the scores as returned.
   """
 
   @doc """
-  Score each passage's relevance to `query`. Returns one raw (unnormalized)
-  logit per passage, in input order — higher means more relevant.
+  Score each passage's relevance to `query`. Returns one score per passage, in
+  input order — higher means more relevant. Raises `Reranking.Failed` when
+  it cannot score this request.
   """
   @callback rerank_scores(query :: String.t(), passages :: [String.t()]) :: [float()]
 
@@ -60,7 +63,7 @@ defmodule RetrievalNode.Reranking do
     not function_exported?(mod, :available?, 0) or mod.available?()
   end
 
-  @doc "Score each passage's relevance to `query`, one raw logit per passage, in order."
+  @doc "Score each passage's relevance to `query`, one score per passage, in order."
   @spec rerank_scores(String.t(), [String.t()]) :: [float()]
   def rerank_scores(query, passages), do: impl().rerank_scores(query, passages)
 end

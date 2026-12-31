@@ -76,6 +76,7 @@ defmodule RetrievalNode.Bench.RerankEvalTest do
       assert result.queries_resolved == 1
       assert result.queries_unresolved == 1
       assert result.top_k == 5
+      assert result.rerank_failures == 0
 
       assert %{false => baseline, true => reranked} = result.modes
 

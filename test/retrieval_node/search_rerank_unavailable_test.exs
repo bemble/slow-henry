@@ -2,6 +2,8 @@ defmodule RetrievalNode.SearchRerankUnavailableTest do
   # async: false — swaps the GLOBAL :reranking_impl app env.
   use RetrievalNode.DataCase, async: false
 
+  import ExUnit.CaptureLog
+
   alias RetrievalNode.Repo
   alias RetrievalNode.Reranking
   alias RetrievalNode.Reranking.NxServingImpl
@@ -19,6 +21,14 @@ defmodule RetrievalNode.SearchRerankUnavailableTest do
     def rerank_scores(_query, _passages), do: raise("must not be called when unavailable")
   end
 
+  defmodule FailingReranking do
+    @moduledoc false
+    @behaviour RetrievalNode.Reranking
+
+    @impl true
+    def rerank_scores(_query, _passages), do: raise(Reranking.Failed, message: "API down")
+  end
+
   defp use_impl(mod) do
     original = Application.fetch_env!(:retrieval_node, :reranking_impl)
     Application.put_env(:retrieval_node, :reranking_impl, mod)
@@ -27,6 +37,15 @@ defmodule RetrievalNode.SearchRerankUnavailableTest do
 
   test "rerank: true keeps the RRF ranking when the reranker is unavailable" do
     use_impl(UnavailableReranking)
+    assert_plain_hit()
+  end
+
+  test "rerank: true keeps the RRF ranking, and logs it, when the reranker fails" do
+    use_impl(FailingReranking)
+    assert capture_log(&assert_plain_hit/0) =~ "API down; keeping the RRF ranking"
+  end
+
+  defp assert_plain_hit do
     embedding = for j <- 0..383, do: if(j == 0, do: 1.0, else: 0.0)
     source = Repo.insert!(%Source{source_type: :git_repo, name: "repo-a", identifier: "repo-a"})
 
