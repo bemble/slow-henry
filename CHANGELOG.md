@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.0](https://github.com/bemble/slow-henry/compare/v0.6.0...v0.7.0) (2026-12-31)
+
+
+### Features
+
+* index GitHub issues (issues = true) ([1dcd7b7](https://github.com/bemble/slow-henry/commit/1dcd7b7c69c24b08b1336724f6d8947b609f5aa0))
+* index GitHub releases (releases = true) ([a9d4b61](https://github.com/bemble/slow-henry/commit/a9d4b613c9e89f404f4f600ef83eaeed1f83931d))
+* index open pull requests (open_pull_requests, bot_pull_requests) ([#43](https://github.com/bemble/slow-henry/issues/43)) ([de00109](https://github.com/bemble/slow-henry/commit/de00109a10e8583c4cf074007a9567fb25fd1489))
+* markdown chunking for everything that isn't code ([#39](https://github.com/bemble/slow-henry/issues/39)) ([241023e](https://github.com/bemble/slow-henry/commit/241023e518453e6c5000c5da4d338f67f0e6f3c4))
+* max_age for a repo's non-code data (PRs for now) ([#44](https://github.com/bemble/slow-henry/issues/44)) ([0d6ad87](https://github.com/bemble/slow-henry/commit/0d6ad8729f5ad2539c54db4ba7ac345079753153))
+* merge upstream bbangert/slow-henry main (3231e9b) ([2a30929](https://github.com/bemble/slow-henry/commit/2a30929306074f32bdfdd290ed1fc560780477c0))
+* merge upstream bbangert/slow-henry main (3231e9b) ([2690566](https://github.com/bemble/slow-henry/commit/269056621b01ba649100895aa17bff1574675614))
+
+
+### Bug Fixes
+
+* a full repo pass no longer deletes the indexed PRs ([c598976](https://github.com/bemble/slow-henry/commit/c598976f4e6b939a30cd611dc5d797b3af63d262))
+* **deps:** bump bandit to 1.14.0 ([#41](https://github.com/bemble/slow-henry/issues/41)) ([942b971](https://github.com/bemble/slow-henry/commit/942b971e1232e56919cf05d8a9e09b3abc124d51))
+
 ## [0.6.0](https://github.com/bemble/slow-henry/compare/v0.5.0...v0.6.0) (2026-10-24)
 
 
