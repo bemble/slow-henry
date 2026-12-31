@@ -11,8 +11,8 @@ defmodule RetrievalNode.Embedding.UnavailableImpl do
   def dimensions, do: 384
 
   @impl true
-  def embed(_text), do: raise(Unavailable, "embedding server down (test)")
+  def embed(_text), do: raise(Unavailable, reason: "embedding server down (test)")
 
   @impl true
-  def embed_batch(_texts), do: raise(Unavailable, "embedding server down (test)")
+  def embed_batch(_texts), do: raise(Unavailable, reason: "embedding server down (test)")
 end

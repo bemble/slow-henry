@@ -103,8 +103,8 @@ defmodule RetrievalNode.Jira.Credentials do
 
   defp base(uri), do: "#{uri.scheme}://#{String.downcase(uri.host)}:#{uri.port}"
 
-  @doc "Whether `base_url` is the scoped-token gateway rather than a site."
-  def gateway?(base_url), do: String.starts_with?(base_url, "https://api.atlassian.com/")
+  # Whether `base_url` is the scoped-token gateway rather than a site.
+  defp gateway?(base_url), do: String.starts_with?(base_url, "https://api.atlassian.com/")
 
   @doc """
   The site that serves the Jira UI, for links to issues: `site_url`, else

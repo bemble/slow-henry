@@ -220,8 +220,14 @@ defmodule RetrievalNodeWeb.SettingsLiveTest do
 
       on_exit(fn ->
         Application.put_env(:retrieval_node, :embedding_impl, prev.impl)
-        Application.put_env(:retrieval_node, RetrievalNode.Embedding.OllamaImpl, prev.ollama)
-        Application.put_env(:retrieval_node, :embedding_req_options, prev.req)
+
+        Application.put_env(
+          :retrieval_node,
+          RetrievalNode.Embedding.OllamaImpl,
+          prev.ollama || []
+        )
+
+        Application.put_env(:retrieval_node, :embedding_req_options, prev.req || [])
       end)
     end
 

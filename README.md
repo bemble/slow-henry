@@ -15,12 +15,13 @@ exposed to clients as **MCP tools** over HTTP.
 
 ## What it does
 
-- **Three sources, one index:** git repos (bare mirrors), Google Docs and
-  resolved Jira issues are chunked and embedded into a single store, so one
+- **Three sources, one index:** git repos (bare mirrors, with their GitHub
+  pull requests, issues and releases on request), Google Docs and resolved Jira
+  issues are chunked and embedded into a single store, so one
   query ranks across all of them.
 - **Hybrid retrieval:** pgvector cosine similarity (HNSW) + Postgres full-text
   search (GIN), fused with RRF (k=60). Optional filters (`source`, `repo`,
-  `lang`, PR people and state, Jira type / people / parent) are applied *before* ranking
+  `lang`, GitHub people and PR / issue state, Jira type / people / parent) are applied *before* ranking
   so filtered searches stay accurate.
 - **Incremental ingestion:** per-source Oban sync jobs stage changed content in
   `pending_chunks` and advance a watermark; one `SourceOwner` process per source
@@ -28,13 +29,19 @@ exposed to clients as **MCP tools** over HTTP.
   bundles, source maps, snapshots, SVGs and text files over 256 KB are skipped.
 - **Local embeddings:** `nomic-embed-text-v1.5`, Matryoshka-truncated to 384
   dimensions — in-process via Bumblebee/Nx.Serving (CPU), or on an Ollama
-  server (e.g. a Mac's GPU, see [Embeddings](#embeddings)).
+  or llama.cpp server (e.g. a GPU, see [Embeddings](#embeddings)).
 - **Secrets-aware:** git and Drive content goes through gitleaks (regex
   fallback), Jira through the regex scanner; secrets are redacted in place
   before anything is embedded, and an append-only audit log records what was
   found (hash only).
 - **MCP tools:** `semantic_search`, `grep`, `get_file` (git),
-  `get_document` (Drive doc / Jira issue text), `list_repos`, at `/mcp`.
+  `get_document` (Drive doc / Jira issue text), `list_repos`, `related_code`,
+  `list_releases` (a repo's GitHub releases, the ones that shipped a PR), at
+  `/mcp`.
+- **Agent memory:** a second MCP server at `/memory/mcp` where agents store and
+  find their own notes: `remember`, `recall`, `journal`, `device_note`,
+  `capture_register`, `forget`. Clients must send an `x-vagus-board` header (who
+  is writing); `x-vagus-task` is optional. No auth, like `/mcp`.
 - **Web UI** (LAN-only, no auth, like `/mcp`):
   - `/` — sources with file/chunk/pending counts, sync status and a Sync button,
     Oban job errors, and database size per table;
@@ -43,6 +50,7 @@ exposed to clients as **MCP tools** over HTTP.
     `sources.toml`);
   - `/sources/:id` — the indexed files of a source and the chunks of each file;
   - `/search` — the same hybrid search as `semantic_search`, with scores;
+  - `/memories` — the stored agent memories, read-only;
   - `/settings` — the app version and one tab per service: GitHub, Jira
     and Google Drive authorization, then **AI**: how to add the MCP server to
     a client (Claude Code, `.mcp.json`, VS Code…) and the embedding backend
@@ -120,10 +128,11 @@ credentials it obtains itself (OAuth tokens) go to `DATA_DIR/secrets.toml`.
 | `DATABASE_URL` | Prod only: takes precedence over the `PG*` variables. |
 | `OLLAMA_ENDPOINT` | Ollama server for embeddings, e.g. `http://localhost:11434` (see [Embeddings](#embeddings)). Unset: in-process CPU model. |
 | `OLLAMA_EMBEDDING_MODEL` | Ollama embedding model (default `nomic-embed-text`). |
+| `EMBEDDING_ENDPOINT` | llama.cpp `llama-server` for embeddings, instead of Ollama (see [Embeddings](#embeddings)). |
 | `RERANKING` | `true` loads the in-process cross-encoder (~91 MB, CPU) at boot for `semantic_search`'s `rerank: true`. Unset: not loaded, and `rerank: true` keeps the normal ranking. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google Drive OAuth client (see below). |
 | `GOOGLE_REFRESH_TOKEN` | Optional: overrides the Google token stored by the `/settings` page. |
-| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub App, for pull requests and private clones (see below). |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub App, for pull requests, issues and private clones (see below). |
 | `GITHUB_TOKEN` | Optional: a token (e.g. a fine-grained PAT) that overrides the one stored by `/settings`. |
 | `DATA_DIR` | The app's data dir: `sources.toml` and `secrets.toml` (default `./data` in dev, `/var/lib/retrieval_node` in a release). |
 | `SOURCES_FILE` | Path of the sources file (default `DATA_DIR/sources.toml`). |
@@ -209,6 +218,25 @@ the LAN). The in-process model is then not loaded at all.
 Through Ollama, chunks are embedded with nomic's `search_document: ` prefix and
 queries with `search_query: `, as the model was trained.
 
+### llama.cpp instead of Ollama
+
+By default embeddings run in-process (Bumblebee/EXLA on the CPU). Instead, they can
+come from an external llama.cpp `llama-server`, typically on a GPU:
+
+1. Build llama.cpp with the Vulkan backend and download the
+   `nomic-embed-text-v1.5` f16 GGUF.
+2. Start the server: `LLAMA_SERVER=/path/to/llama-server EMBED_MODEL=/path/to/model.gguf bin/embed-server`
+   (optional `EMBED_DEVICE`, `PORT`; defaults to `127.0.0.1:8089`).
+3. Start the app with `EMBEDDING_ENDPOINT=http://127.0.0.1:8089`. The in-process
+   embedding model is then not loaded, and `/healthz` probes the server.
+
+Texts are truncated to 512 tokens, as in-process. Vectors are interchangeable with
+the in-process ones (median cosine 0.99995 measured), so no re-embed is needed. If
+the server is down, the same applies as for Ollama below. The reranker stays in-process.
+`EMBEDDING_ENDPOINT` wins when `OLLAMA_ENDPOINT` is set too.
+
+### Switching and outages
+
 **Switching setups.** Vectors from different backends, models or prefixes
 don't mix well in one index. Every chunk records the setup that embedded it
 (`chunks.embedding_profile`, e.g. `ollama:nomic-embed-text:nomic-prefixes:384`);
@@ -222,11 +250,13 @@ mix rn.reembed     # only chunks not on the current setup; re-run to resume
 
 It re-embeds the stored chunk text without re-chunking, and can run while
 the server is up (a chunk the server rewrites meanwhile keeps its new vector).
+Top-level code chunks get their "defines: …" header back only when their file is
+next ingested. Agent memories are not re-embedded.
 
-**When Ollama is unreachable** (connection refused, timeout, 502/503/504),
-nothing is lost or given up: ingestion defers the source's staged files and
-retries every minute without spending their attempts, and search falls back
-to full-text ranking — the search page shows a notice, and the
+**When Ollama (or llama-server) is unreachable** (connection refused, timeout, 502/503/504),
+nothing is lost or given up: ingestion pauses the source and retries, from
+15 seconds up to every 5 minutes, without spending the files' attempts, and
+search falls back to full-text ranking — the search page shows a notice, and the
 `semantic_search` MCP tool returns `"mode": "text_only"` instead of
 `"hybrid"`.
 
@@ -246,7 +276,9 @@ url = "https://github.com/my-org/my-repo.git"  # clone URL (the source identity)
 # pull_requests = true                         # also index merged PRs (default false)
 # open_pull_requests = true                    # and open ones, with pull_requests (default false)
 # bot_pull_requests = true                     # and open ones bots opened, with open_pull_requests (default false)
-# max_age = "2y"                               # drop non-code data (PRs) older than this: <n>d, w, m or y
+# issues = true                                # also index issues, open and closed (default false)
+# releases = true                              # also index releases, with the PRs they contain (default false)
+# max_age = "2y"                               # drop non-code data (PRs, issues, releases) older than this: <n>d, w, m or y
 
 [[jira]]
 project = "CLOUD"                # project key (the source identity)
@@ -264,8 +296,8 @@ include = ["0AbCdEfGhIjKlMnOpQ"] # shared drive or folder ids (folders: whole tr
 The **Edit sources** page (`/sources/edit`, from the Sources page) writes
 this file for you: GitHub repos are picked from the ones your GitHub
 connection can read (any other git URL, or a public repo, can be added by its
-URL), each with its pull request options (merged, open, open bot PRs,
-max age),
+URL), each with its GitHub options (merged, open and open bot PRs, issues,
+releases, max age),
 Jira projects are added by key with their options, `exclude` patterns
 and Drive ids are plain text fields (a pasted Drive folder URL is turned into
 its id), and a review step shows what will change
@@ -308,11 +340,36 @@ is set too (they're marked `bot` in the metadata). An open PR that gets merged
 is replaced by its merged version; one closed without merge is removed.
 Turning any of these options off removes the PRs it indexed.
 
+`issues = true` indexes the repo's issues the same way, open and closed (a
+closed issue keeps its discussion and resolution), under `issues/<number>`:
+title, author, state (and why it was closed), labels, assignees, the linked
+PRs (that closed it, or will once merged), the description and the human
+comments. Issues bots opened
+are kept, marked `bot`. `semantic_search`'s `issue_state` filter (`"open"` /
+`"closed"`) selects them, `author` matches their author and `involves` their
+author or assignees. They are synced hourly; turning the option off removes
+them.
+
+`releases = true` indexes the repo's published GitHub releases (drafts left
+out, pre-releases kept and marked), one document each under
+`releases/<tag>`: tag, date, author, URL, the notes, then the pull requests
+and other commits it contains since the previous release. Those come from
+the git mirror, not from the API: the first-parent history between the two
+tags, PR numbers read from squash (`Fix login (#123)`) and merge (`Merge pull
+request #123 …`) commits. The previous release is the newest earlier one the
+tag descends from, pre-releases skipped for a stable one, so `1.9.1` on a
+maintenance branch is compared to `1.9.0`, and `2.0.0` to `1.9.0` rather than
+to its last beta. The `list_releases` MCP tool lists a repo's releases, the
+ones that shipped a given PR (`pr`), or one release's whole document (`tag`).
+They are synced hourly; turning the option off removes them.
+
 `max_age = "2y"` (a number and `d`, `w`, `m` or `y`) limits a repo's
-non-code data — its pull requests, for now — to a rolling window: a merged
-PR is kept while its merge is younger than that, an open one while its last
-activity is. Each PR sync drops what left the window, and changing the
-value re-reads the PR history. The code itself is never limited.
+non-code data — its pull requests, issues and releases — to a rolling
+window: a merged PR (closed issue, release) is kept while its merge
+(closing, publication) is younger than that, an open one while its last
+activity is. Each sync drops what left the
+window, and changing the value re-reads their history. The code itself is
+never limited.
 
 New sources get their first sync right away, then git syncs every 15 minutes,
 Jira hourly and Drive every 30 minutes (plus a full Drive pass daily at 04:15).
@@ -402,7 +459,7 @@ When the server runs on another machine than the browser, Google's redirect to
 
 ### GitHub
 
-Merged pull requests, and clones of private `https://github.com/` repos, use
+Pull requests, issues, releases, and clones of private `https://github.com/` repos, use
 the token of a **GitHub App**, obtained through the device flow — no `gh` CLI,
 no redirect, so it works on a headless server. The token can only do what the
 App's permissions allow, on the repos where the App is installed and you have
@@ -412,8 +469,9 @@ One-time setup:
 
 1. GitHub → Settings → Developer settings → **GitHub Apps** → New GitHub App.
    Any homepage URL; **uncheck Webhook**; check **Enable Device Flow**.
-2. Repository permissions, all **read-only**: Contents, Pull requests (Metadata
-   is added automatically). Nothing else.
+2. Repository permissions, all **read-only**: Contents (code and releases),
+   Pull requests, Issues (for `issues = true`); Metadata is added
+   automatically. Nothing else.
 3. Create it, note the **Client ID**, generate a **client secret**, and set
    `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`. If the App must be installed on
    an organization you don't own, make it installable by **Any account**.
@@ -425,10 +483,14 @@ One-time setup:
    tokens 6 months when unused). **Disconnect** forgets it.
 
 `GITHUB_TOKEN`, if set, is used instead and never refreshed. Without any token,
-PR syncs are cancelled and git falls back to its own credential helper.
+PR, issue and release syncs are cancelled and git falls back to its own credential helper.
 
 ## Project plan
 
 The build is sequenced in `.claude/plans/retrieval-node/plan.md` (10 phases,
 Phase 0 scaffold → Phase 9 validation). Design rationale lives under
 `.claude/plans/retrieval-node/research/`.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

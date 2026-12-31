@@ -34,6 +34,7 @@ defmodule RetrievalNode.Ingest.GitMirror do
           | :git_timeout
           | :git_supervisor_down
           | :empty_repo
+          | :unresolved_ref
           | {:git, integer(), String.t()}
 
   # A ref/sha that cannot be mistaken for a git option: alphanumeric start, then
@@ -49,9 +50,9 @@ defmodule RetrievalNode.Ingest.GitMirror do
   # and a caller that traps exits never gets a stray {:EXIT, pid, :normal}.
   @task_supervisor RetrievalNode.GitTaskSupervisor
 
-  @doc "Root directory holding the `<slug>.git` bare mirrors."
+  # Root directory holding the `<slug>.git` bare mirrors.
   @spec mirror_root() :: String.t()
-  def mirror_root do
+  defp mirror_root do
     Application.get_env(
       :retrieval_node,
       :git_mirror_root,
@@ -71,6 +72,12 @@ defmodule RetrievalNode.Ingest.GitMirror do
   @doc """
   Ensure a mirror exists and is current: `git clone --mirror` if absent, else
   `git fetch --prune`. `url` must use an allowlisted transport.
+
+  Invariant: after every successful fetch of an existing mirror, the mirror's
+  `HEAD` points at the remote's current default branch (so an upstream rename or
+  default-branch switch is followed). A remote that advertises no default branch
+  (empty repo, detached HEAD) leaves `HEAD` unchanged and still succeeds; a failed
+  fetch or HEAD update returns the error.
   """
   @spec ensure_mirror(repo, String.t()) :: {:ok, String.t()} | {:error, reason}
   def ensure_mirror(slug, url) do
@@ -92,7 +99,15 @@ defmodule RetrievalNode.Ingest.GitMirror do
 
     result =
       if File.dir?(path) do
-        git({["--git-dir", path, "fetch", "--prune", "origin"], env}, [0], network_timeout())
+        with {:ok, out} <-
+               git(
+                 {["--git-dir", path, "fetch", "--prune", "origin"], env},
+                 [0],
+                 network_timeout()
+               ),
+             :ok <- follow_remote_head(path, env) do
+          {:ok, out}
+        end
       else
         File.mkdir_p!(mirror_root())
         git({["clone", "--mirror", "--end-of-options", url, path], env}, [0], network_timeout())
@@ -143,6 +158,69 @@ defmodule RetrievalNode.Ingest.GitMirror do
   end
 
   defp github_auth_env(_url), do: []
+
+  # A mirror fetch updates and prunes branches but never the mirror's own HEAD
+  # symref, so a renamed/switched upstream default branch would leave HEAD on a
+  # pruned (unresolvable) or stale branch. A remote that advertises no symref
+  # (empty repo, detached HEAD) leaves HEAD alone.
+  #
+  # Every git call here is part of the sync, not an MCP-facing read, so each one
+  # runs under network_timeout like the fetch. Only "the remote named no usable
+  # branch" is a success that leaves HEAD alone; a git call that could not run
+  # (timeout, supervisor down) fails the sync so it retries, rather than
+  # reporting success over a stale HEAD.
+  defp follow_remote_head(path, env) do
+    with {:ok, out} <- sync_git(path, ["ls-remote", "--symref", "origin", "HEAD"], env),
+         {:ok, target} <- remote_head_target(out),
+         {:ok, current} <- current_head_target(path) do
+      point_head(path, target, current)
+    else
+      :none -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp point_head(_path, target, target), do: :ok
+
+  defp point_head(path, target, _current) do
+    with {:ok, _} <- sync_git(path, ["symbolic-ref", "HEAD", target]), do: :ok
+  end
+
+  # `env` carries the GitHub token; only `ls-remote` contacts the remote.
+  defp sync_git(path, args, env \\ []),
+    do: git({["--git-dir", path | args], env}, [0], network_timeout())
+
+  # The remote's `ref: refs/heads/<branch>\tHEAD` line. The name is untrusted,
+  # but it is only ever passed to `symbolic-ref HEAD <target>` as a positional
+  # that starts with `refs/heads/`, so git's own ref-name rules are the right
+  # check: safe_ref/1's narrower alphabet would reject legal default branches
+  # (`_main`, `rel+1`) and leave HEAD dangling. check-ref-format exits 1 for a
+  # malformed name; any other failure is an execution error and propagates.
+  defp remote_head_target(ls_remote_out) do
+    case Regex.run(~r/^ref: (refs\/heads\/[^\t\n]+)\tHEAD$/m, ls_remote_out,
+           capture: :all_but_first
+         ) do
+      [target] ->
+        case git(["check-ref-format", target], [0], network_timeout()) do
+          {:ok, _} -> {:ok, target}
+          {:error, {:git, 1, _}} -> :none
+          {:error, _} = err -> err
+        end
+
+      _ ->
+        :none
+    end
+  end
+
+  # `nil` for a detached HEAD (symbolic-ref exits non-zero: not a symbolic ref),
+  # which then gets repointed like any other mismatch.
+  defp current_head_target(path) do
+    case sync_git(path, ["symbolic-ref", "HEAD"]) do
+      {:ok, out} -> {:ok, String.trim(out)}
+      {:error, {:git, _code, _out}} -> {:ok, nil}
+      {:error, _} = err -> err
+    end
+  end
 
   @doc """
   Resolve a ref (default HEAD) to its commit sha. A brand-new repo with no
@@ -305,6 +383,68 @@ defmodule RetrievalNode.Ingest.GitMirror do
   defp entry_statuses({<<"C", _::binary>>, _old_path, new_path}), do: [{:added, new_path}]
   defp entry_statuses({_status, _old_path, new_path}), do: [{:modified, new_path}]
 
+  @doc """
+  The first-parent commits reachable from `to` but not from `from` (nil: the
+  whole history up to `to`), newest first, at most `max`: each one's
+  `subject` and `body`. First parent only, so a merged branch shows as its
+  merge commit, not as the commits it brought in.
+  """
+  @spec log(repo, String.t() | nil, String.t(), pos_integer()) ::
+          {:ok, [%{subject: String.t(), body: String.t()}]} | {:error, reason}
+  def log(slug, from, to, max) do
+    with {:ok, to} <- safe_ref(to),
+         {:ok, range} <- log_range(from, to),
+         {:ok, path} <- mirror_path(slug),
+         {:ok, out} <-
+           git([
+             "--git-dir",
+             path,
+             "log",
+             "--first-parent",
+             "--max-count=#{max}",
+             "--format=%x1e%s%x1f%b",
+             "--end-of-options",
+             range
+           ]) do
+      commits =
+        for record <- String.split(out, "\x1e", trim: true),
+            [subject, body] <- [String.split(record, "\x1f", parts: 2)],
+            do: %{subject: String.trim(subject), body: String.trim(body)}
+
+      {:ok, commits}
+    end
+  end
+
+  defp log_range(nil, to), do: {:ok, to}
+
+  defp log_range(from, to) do
+    with {:ok, from} <- safe_ref(from), do: {:ok, "#{from}..#{to}"}
+  end
+
+  @doc "Whether commit `ancestor` is an ancestor of (or is) commit `descendant`."
+  @spec ancestor?(repo, String.t(), String.t()) :: boolean()
+  def ancestor?(slug, ancestor, descendant) do
+    with {:ok, ancestor} <- safe_ref(ancestor),
+         {:ok, descendant} <- safe_ref(descendant),
+         {:ok, path} <- mirror_path(slug) do
+      # Exit 1 is "no"; anything else (an unknown commit) is not a yes either.
+      git(
+        [
+          "--git-dir",
+          path,
+          "merge-base",
+          "--is-ancestor",
+          "--end-of-options",
+          ancestor,
+          descendant
+        ],
+        [0]
+      ) == {:ok, ""}
+    else
+      _ -> false
+    end
+  end
+
   @doc "Return a file's exact bytes at `ref` (default HEAD). The sole full-content path."
   @spec show(repo, String.t(), String.t()) :: {:ok, String.t()} | {:error, reason}
   def show(slug, path, ref \\ "HEAD") do
@@ -354,14 +494,24 @@ defmodule RetrievalNode.Ingest.GitMirror do
     # `-z` NUL-delimits fields so a `:` in a file path can't corrupt parsing.
     with {:ok, ref} <- safe_ref(ref),
          {:ok, gitdir} <- mirror_path(slug),
-         {:ok, git} <- find_git(),
-         {:ok, out, truncated?} <-
-           run_grep(
-             git,
-             ["--git-dir", gitdir, "grep", "-n", "-I", "-z", "-m", "#{@grep_max_per_file}"] ++
-               ["-e", pattern, ref]
-           ) do
-      {:ok, parse_grep(slug, ref, out), truncated?}
+         {:ok, git} <- find_git() do
+      args = ["--git-dir", gitdir, "grep", "-n", "-I", "-z", "-m", "#{@grep_max_per_file}"]
+
+      case run_grep(git, args ++ ["-e", pattern, ref]) do
+        {:ok, out, truncated?} -> {:ok, parse_grep(slug, ref, out), truncated?}
+        {:error, {:git, _, _}} = error -> classify_grep_failure(gitdir, ref, error)
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  # A bad pattern and an unresolvable ref both exit 128, so only probing the ref
+  # tells them apart. Runs on the failure path only.
+  defp classify_grep_failure(gitdir, ref, error) do
+    case git(["--git-dir", gitdir, "rev-parse", "--verify", "--quiet", "#{ref}^{tree}"]) do
+      {:ok, _} -> error
+      {:error, {:git, _, _}} -> {:error, :unresolved_ref}
+      {:error, _} = probe_error -> probe_error
     end
   end
 

@@ -22,7 +22,13 @@ defmodule RetrievalNode.Application do
         {Task.Supervisor, name: RetrievalNode.ChunkTaskSupervisor},
         # Runs Ingest.GitMirror's git subprocess tasks, likewise unlinked from
         # their callers (async_nolink + yield/shutdown).
-        {Task.Supervisor, name: RetrievalNode.GitTaskSupervisor}
+        {Task.Supervisor, name: RetrievalNode.GitTaskSupervisor},
+        # Runs MCP.Tools.Grep's per-repo workers. Separate from GitTaskSupervisor
+        # on purpose: each worker is the caller that kills its git process when
+        # the git task dies, so the two must not go down together.
+        {Task.Supervisor, name: RetrievalNode.GrepTaskSupervisor},
+        # Runs the query embed of Memory.Query.search/3 under a deadline.
+        {Task.Supervisor, name: RetrievalNode.MemoryTaskSupervisor}
       ] ++
         embedding_children() ++
         reranking_children() ++
@@ -41,6 +47,9 @@ defmodule RetrievalNode.Application do
           # ConnTest, so we drive it from our own config (default on; a future
           # worker-only release can set `mcp_server_start: false`).
           {RetrievalNode.MCP.Server, transport: {:streamable_http, start: mcp_server_start?()}},
+          # The vagus-memory server, mounted at /memory/mcp; same switch.
+          {RetrievalNode.Memory.MCP.Server,
+           transport: {:streamable_http, start: mcp_server_start?()}},
           # Start to serve requests, typically the last entry
           RetrievalNodeWeb.Endpoint
         ]

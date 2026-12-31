@@ -8,7 +8,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   at the edge of what the macro DSL expresses cleanly, and the load-bearing
   correctness property is far easier to read (and `EXPLAIN ANALYZE`) in plain
   SQL. That property: the optional `source_id`/`repo`/`lang`/`source_type`
-  (and PR `author`/`reviewer`/`involves`/`pr_state`, Jira `issue_type`/`assignee`/
+  (and GitHub `author`/`reviewer`/`involves`/`pr_state`/`issue_state`, Jira `issue_type`/`assignee`/
   `reporter`/`parent`) filters are applied **inside each leg's own `WHERE`** — so the `row_number()`
   window ranks only the already-filtered set. A filter applied after fusion
   could let an out-of-scope chunk consume a rank-1 slot and starve an in-scope
@@ -46,6 +46,20 @@ defmodule RetrievalNode.Search.HybridQuery do
   `:graph_leg_timeout_ms` statement timeout, falling back to the plain
   two-leg query (with a warning) if it is exceeded.
 
+  ## Vector leg depth
+
+  pgvector's HNSW scan returns at most `hnsw.ef_search` rows (default 40),
+  whatever the `LIMIT`, and applies a `WHERE` filter to those candidates
+  afterwards. Left at defaults, the vector leg's "`@candidate_pool`
+  candidates" would be ~40 (fewer when filtered), starving fusion of
+  exact-rank answers. So every execution of a query containing the vector leg
+  runs under `with_vector_scan_settings/1`: `hnsw.ef_search` = the candidate
+  pool (the pool must not exceed pgvector's 1000 cap) and
+  `hnsw.iterative_scan = strict_order`, which keeps scanning until `LIMIT`
+  filtered rows are found while preserving exact distance order
+  (`relaxed_order` was measured to reorder results). The settings are
+  transaction-local.
+
   Returns back-link projection maps (no `content`) ordered by fused score desc;
   full content is fetched separately (`get_file` / targeted `Repo.get`) only when
   a result is actually expanded, keeping the hot search path row/token-lean.
@@ -63,6 +77,18 @@ defmodule RetrievalNode.Search.HybridQuery do
   # to exercise pool-starvation (the filters-inside-CTE property) without seeding
   # 200+ rows. Defaults to 200 in prod.
   @candidate_pool Application.compile_env(:retrieval_node, :rrf_candidate_pool, 200)
+
+  if @candidate_pool < 1 or @candidate_pool > 1000 do
+    raise CompileError,
+      description: ":rrf_candidate_pool must be within 1..1000 (pgvector hnsw.ef_search cap)"
+  end
+
+  @vector_scan_gucs [
+    {"hnsw.ef_search", Integer.to_string(@candidate_pool)},
+    {"hnsw.iterative_scan", "strict_order"}
+  ]
+
+  @vector_scan_settings_sql "SELECT set_config('hnsw.ef_search', $1, true), set_config('hnsw.iterative_scan', $2, true)"
 
   # significant_terms/1 tuning: terms under this length are noise (stopword-ish
   # fragments), and each extra term is one more `unnest` row evaluated per
@@ -119,6 +145,7 @@ defmodule RetrievalNode.Search.HybridQuery do
           reporter: String.t() | nil,
           parent: String.t() | nil,
           pr_state: String.t() | nil,
+          issue_state: String.t() | nil,
           top_k: pos_integer(),
           graph: boolean()
         ]
@@ -130,21 +157,26 @@ defmodule RetrievalNode.Search.HybridQuery do
   # query — no entity JOIN text appears in it at all.
   # ---------------------------------------------------------------------
 
-  # Filter predicates ($5–$16), for a bare `chunks` FROM (`q = ""`: the vector
+  # Filter predicates ($5–$17), for a bare `chunks` FROM (`q = ""`: the vector
   # and FTS legs) or the entity leg's joined `chunks c` (`q = "c."`).
   #
-  # GitHub logins are case-insensitive; PR chunks carry `reviewers` as a jsonb
-  # array (`PullRequestSync`), other chunks have none and never match. Jira
+  # GitHub logins are case-insensitive; PR chunks carry `reviewers` and
+  # GitHub issue chunks `assignees` as jsonb arrays (`PullRequestSync`,
+  # `IssueSync`), other chunks have none and never match: `involves` is the
+  # author, a reviewer or an assignee. Jira
   # people are display names, matched as a case-insensitive substring
   # ("pierre" finds "Pierre Clément"); type and parent key are exact. Chunks
   # without the metadata (code, Drive) never match. A PR's `state` is "open"
   # or "merged"; PRs indexed before states existed have none and are merged.
+  # A GitHub issue's is "open" or "closed".
   filters = fn q ->
-    reviewed_by = fn param ->
+    listed_in = fn field, param ->
       "EXISTS (SELECT 1 FROM jsonb_array_elements_text(" <>
-        "CASE jsonb_typeof(#{q}metadata->'reviewers') WHEN 'array' THEN #{q}metadata->'reviewers' END" <>
+        "CASE jsonb_typeof(#{q}metadata->'#{field}') WHEN 'array' THEN #{q}metadata->'#{field}' END" <>
         ") r WHERE lower(r) = lower(#{param}))"
     end
+
+    reviewed_by = &listed_in.("reviewers", &1)
 
     contains = fn field, param ->
       "strpos(lower(#{q}metadata->>'#{field}'), lower(#{param})) > 0"
@@ -158,13 +190,15 @@ defmodule RetrievalNode.Search.HybridQuery do
         AND ($9::text IS NULL OR lower(#{q}metadata->>'author') = lower($9))
         AND ($10::text IS NULL OR #{reviewed_by.("$10")})
         AND ($11::text IS NULL OR lower(#{q}metadata->>'author') = lower($11)
-             OR #{reviewed_by.("$11")})
+             OR #{reviewed_by.("$11")} OR #{listed_in.("assignees", "$11")})
         AND ($12::text IS NULL OR lower(#{q}metadata->>'issue_type') = lower($12))
         AND ($13::text IS NULL OR #{contains.("assignee", "$13")})
         AND ($14::text IS NULL OR #{contains.("reporter", "$14")})
         AND ($15::text IS NULL OR upper(#{q}metadata->>'parent') = upper($15))
         AND ($16::text IS NULL OR (#{q}metadata ? 'pr'
-             AND coalesce(#{q}metadata->>'state', 'merged') = lower($16)))\
+             AND coalesce(#{q}metadata->>'state', 'merged') = lower($16)))
+        AND ($17::text IS NULL OR (#{q}metadata ? 'issue'
+             AND #{q}metadata->>'state' = lower($17)))\
     """
   end
 
@@ -207,7 +241,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   # matches is what made the leg cost hundreds of ms.
   @term_match_cap 200
 
-  # entity_search: each significant query term ($18+) is matched as an ILIKE
+  # entity_search: each significant query term ($19+) is matched as an ILIKE
   # substring of entities.qualified_name (trigram GIN index), then followed
   # through entity_mentions to the linked chunk. Two stages, and the split
   # matters: `entity_matches` pre-selects matching symbols FIRST, scores only
@@ -267,7 +301,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   )\
   """
 
-  # entity_search contributes at weight $17 (config `:graph_leg_weight`)
+  # entity_search contributes at weight $18 (config `:graph_leg_weight`)
   # rather than 1.0 like the tuned vector/FTS pair — see moduledoc.
   @fused_three_leg_sql """
   fused AS (
@@ -277,7 +311,7 @@ defmodule RetrievalNode.Search.HybridQuery do
       UNION ALL
       SELECT id, rank, 1.0::float AS weight FROM fts_search
       UNION ALL
-      SELECT id, rank, $17::float AS weight FROM entity_search
+      SELECT id, rank, $18::float AS weight FROM entity_search
     ) ranked
     GROUP BY id
   )\
@@ -307,13 +341,13 @@ defmodule RetrievalNode.Search.HybridQuery do
   # planner, which then prefers a LIMIT-driven seq scan of the whole entities
   # table. A term matching more than @term_match_cap entities is dropped from
   # the leg (non-discriminating; see the cap's comment). Term i binds at
-  # $(18 + 2i) with its ILIKE pattern at $(19 + 2i), after the filters ($5–$16)
-  # and the leg weight ($17).
+  # $(19 + 2i) with its ILIKE pattern at $(20 + 2i), after the filters ($5–$17)
+  # and the leg weight ($18).
   defp entity_matches_sql(term_count) do
     per_term =
       Enum.map_join(0..(term_count - 1), "\n      UNION ALL\n", fn i ->
-        term = 18 + 2 * i
-        pat = 19 + 2 * i
+        term = 19 + 2 * i
+        pat = 20 + 2 * i
 
         """
         (SELECT #{i} AS term_idx, e.id, word_similarity($#{term}::text, e.qualified_name) AS sim
@@ -363,7 +397,9 @@ defmodule RetrievalNode.Search.HybridQuery do
   one — so they only ever return PR chunks. `:issue_type` (e.g. `"Bug"`),
   `:assignee`/`:reporter` (part of a display name) and `:parent` (the parent
   issue key, e.g. an epic) only ever return Jira chunks. `:pr_state`
-  (`"open"`/`"merged"`) only returns PR chunks in that state. A nil
+  (`"open"`/`"merged"`) only returns PR chunks in that state, `:issue_state`
+  (`"open"`/`"closed"`) GitHub issue chunks. `:involves` also matches a
+  GitHub issue's author or assignees. A nil
   `:embedding` runs a text-only search.
 
   `:graph` (default from config `:graph_leg_default`, currently `false`) adds
@@ -408,10 +444,11 @@ defmodule RetrievalNode.Search.HybridQuery do
       opts[:assignee],
       opts[:reporter],
       opts[:parent],
-      opts[:pr_state]
+      opts[:pr_state],
+      opts[:issue_state]
     ]
 
-    plain = fn -> Repo.query!(@sql, base_params) end
+    plain = fn -> with_vector_scan_settings(fn -> Repo.query!(@sql, base_params) end) end
 
     result =
       if graph? do
@@ -451,8 +488,8 @@ defmodule RetrievalNode.Search.HybridQuery do
   @spec run_graph_query(String.t(), [term()], pos_integer()) ::
           {:ok, Postgrex.Result.t()} | :timeout
   def run_graph_query(sql, params, timeout_ms) do
-    {:ok, outcome} =
-      Repo.transaction(fn ->
+    outcome =
+      with_vector_scan_settings(fn ->
         %Postgrex.Result{rows: [[previous]]} =
           Repo.query!("SELECT current_setting('statement_timeout')")
 
@@ -469,6 +506,26 @@ defmodule RetrievalNode.Search.HybridQuery do
     end
   end
 
+  @doc false
+  # The single choke point for executing SQL that contains the vector leg:
+  # applies the pgvector HNSW scan settings (see moduledoc) transaction-locally
+  # around `fun`, returning its result. One statement suffices even on a fresh
+  # connection: the placeholder GUCs are adopted when pgvector loads. Inside a
+  # caller's transaction (a savepoint) the settings outlive the call until that
+  # transaction ends; that is harmless, as they only widen the HNSW scan for
+  # any later vector query in it. Public only so tests can observe the settings
+  # while `fun` runs.
+  @spec with_vector_scan_settings((-> result)) :: result when result: term()
+  def with_vector_scan_settings(fun) do
+    {:ok, result} =
+      Repo.transaction(fn ->
+        Repo.query!(@vector_scan_settings_sql, Enum.map(@vector_scan_gucs, &elem(&1, 1)))
+        fun.()
+      end)
+
+    result
+  end
+
   defp graph_leg_timeout_ms do
     case Application.get_env(:retrieval_node, :graph_leg_timeout_ms, 50) do
       ms when is_integer(ms) and ms > 0 -> ms
@@ -482,7 +539,7 @@ defmodule RetrievalNode.Search.HybridQuery do
   # ILIKE's default escape character.
   defp like_pattern(term), do: "%" <> String.replace(term, ~r/([%_\\])/, "\\\\\\1") <> "%"
 
-  # Normalized to a non-negative float: the SQL binds it as `$17::float`, and a
+  # Normalized to a non-negative float: the SQL binds it as `$18::float`, and a
   # misconfigured (negative/non-numeric) weight must not invert or break fusion.
   defp graph_leg_weight do
     case Application.get_env(:retrieval_node, :graph_leg_weight, 0.5) do
@@ -530,6 +587,10 @@ defmodule RetrievalNode.Search.HybridQuery do
   defp to_float(%Decimal{} = d), do: Decimal.to_float(d)
   defp to_float(n) when is_float(n), do: n
   defp to_float(n) when is_integer(n), do: n * 1.0
+
+  @doc "The largest `top_k` `search/1` will honor."
+  @spec max_top_k() :: pos_integer()
+  def max_top_k, do: @max_top_k
 
   @doc """
   Clamp a caller-supplied `top_k` to `[1, #{@max_top_k}]`, defaulting to

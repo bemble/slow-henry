@@ -8,12 +8,16 @@ defmodule RetrievalNode.Embedding.Reembed do
   `Embedding.profile/0` are redone, so an interrupted run simply resumes;
   `all: true` redoes everything. Chunks are not re-chunked: the embedded text
   is rebuilt from the stored `context_breadcrumb` and `content`, exactly as
-  `Ingest.FileIngest` builds it.
+  `Ingest.FileIngest` builds it — except for top-level code chunks, whose
+  "defines: …" header and import stripping (`Chunking.EmbedText`) need the
+  file's AST: they are embedded without them until the file is next ingested.
+  `metadata["embed_hash"]` is rewritten to the text actually embedded, so that
+  ingest sees the difference and re-embeds them instead of reusing the vector.
   """
 
   import Ecto.Query
 
-  alias RetrievalNode.Chunking.Breadcrumb
+  alias RetrievalNode.Chunking.EmbedText
   alias RetrievalNode.Embedding
   alias RetrievalNode.Repo
   alias RetrievalNode.Retrieval.{Chunk, Source}
@@ -51,15 +55,15 @@ defmodule RetrievalNode.Embedding.Reembed do
         done
 
       rows ->
-        vectors =
-          rows
-          |> Enum.map(fn {_, crumb, content, _} -> text(crumb, content) end)
-          |> Embedding.embed_batch()
+        texts =
+          Enum.map(rows, fn {_, crumb, content, _} -> EmbedText.legacy_text(crumb, content) end)
+
+        vectors = Embedding.embed_batch(texts)
 
         if length(vectors) != length(rows),
           do: raise("embed_batch returned #{length(vectors)} vectors for #{length(rows)} chunks")
 
-        write!(rows, vectors, profile)
+        write!(rows, texts, vectors, profile)
 
         {last, _, _, _} = List.last(rows)
         done = done + length(rows)
@@ -71,21 +75,33 @@ defmodule RetrievalNode.Embedding.Reembed do
   # Only if the chunk's text is still the one embedded: the server may have
   # rewritten it meanwhile (with the current profile already), and its vector
   # must not be replaced by the old text's.
-  defp write!(rows, vectors, profile) do
+  defp write!(rows, texts, vectors, profile) do
     now = DateTime.utc_now()
 
     Repo.transaction(fn ->
-      Enum.zip_with(rows, vectors, fn {id, _, _, hash}, vector ->
-        Repo.update_all(from(c in Chunk, where: c.id == ^id and c.content_hash == ^hash),
-          set: [embedding: Pgvector.new(vector), embedding_profile: profile, updated_at: now]
+      Enum.zip_with([rows, texts, vectors], fn [{id, _, _, hash}, text, vector] ->
+        embed_hash = :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
+
+        from(c in Chunk,
+          where: c.id == ^id and c.content_hash == ^hash,
+          update: [
+            set: [
+              embedding: ^Pgvector.new(vector),
+              embedding_profile: ^profile,
+              metadata:
+                fragment(
+                  "coalesce(?, '{}'::jsonb) || jsonb_build_object('embed_hash', ?::text)",
+                  c.metadata,
+                  ^embed_hash
+                ),
+              updated_at: ^now
+            ]
+          ]
         )
+        |> Repo.update_all([])
       end)
     end)
   end
-
-  # Same text FileIngest embeds: the breadcrumb prepended to the chunk text.
-  defp text(crumb, content) when crumb in [nil, ""], do: content
-  defp text(crumb, content), do: Breadcrumb.prepend(crumb, content)
 
   defp scope(nil), do: from(c in Chunk)
 

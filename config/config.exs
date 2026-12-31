@@ -19,7 +19,7 @@ config :retrieval_node, RetrievalNode.Repo, types: RetrievalNode.PostgrexTypes
 # Swappable subsystem implementations (behaviours defined in later phases).
 # Selected at runtime via Application.get_env/2 so the two changeable seams —
 # chunking (tree-sitter NIF vs pure-Elixir heuristic) and embedding (in-process
-# Nx.Serving vs llama.cpp sidecar) — can be swapped per environment without
+# Nx.Serving vs llama.cpp llama-server over HTTP, see runtime.exs EMBEDDING_ENDPOINT) — can be swapped per environment without
 # touching call sites. `:test` overrides `chunking_impl` to keep tests NIF-free.
 config :retrieval_node,
   chunking_impl: RetrievalNode.Chunking.TreeSitterImpl,
@@ -37,7 +37,9 @@ config :retrieval_node,
 # per-source serialization point instead of Oban concurrency limits.
 # `sync: 3` is I/O-bound (git/HTTP), so 3 concurrent discovery jobs is plenty.
 # Pruner keeps 14d of job history; Lifeline rescues jobs orphaned >20m. Repo
-# pool_size is raised (dev/runtime) to num_queues + sum(limits) + buffer.
+# pool_size is raised (dev/runtime) to num_queues + sum(limits) + buffer
+# (2 queues + 4 slots = 6 here; `memory_embed: 1` embeds agent memories, see
+# `Memory.EmbedWorker`).
 #
 # CUTOVER PRECONDITION: the retired `chunk`/`embed`/`upsert` queues are gone,
 # and `Ingest.SourceOwner` only ever drains `raw`/`deleted` staging rows. Any
@@ -49,7 +51,7 @@ config :retrieval_node,
 # nothing to drain.
 config :retrieval_node, Oban,
   repo: RetrievalNode.Repo,
-  queues: [sync: 3],
+  queues: [sync: 3, memory_embed: 1],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 14},
     {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(20)},
@@ -61,6 +63,13 @@ config :retrieval_node, Oban,
        {"*/15 * * * *", RetrievalNode.Ingest.Workers.SyncScheduler, args: %{"kind" => "git"}},
        # Merged PRs of the git sources that opted in (pull_requests = true).
        {"40 * * * *", RetrievalNode.Ingest.Workers.SyncScheduler, args: %{"kind" => "git_prs"}},
+       # Issues of the git sources that opted in (issues = true).
+       {"45 * * * *", RetrievalNode.Ingest.Workers.SyncScheduler,
+        args: %{"kind" => "git_issues"}},
+       # Releases of the git sources that opted in (releases = true), after
+       # the :45 repo fetch so new tags are in the mirror.
+       {"50 * * * *", RetrievalNode.Ingest.Workers.SyncScheduler,
+        args: %{"kind" => "git_releases"}},
        {"0 * * * *", RetrievalNode.Ingest.Workers.SyncScheduler, args: %{"kind" => "jira"}},
        {"*/30 * * * *", RetrievalNode.Ingest.Workers.SyncScheduler, args: %{"kind" => "drive"}},
        # Daily full Drive pass (scope/classification drift the changes feed can't
